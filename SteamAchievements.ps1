@@ -44,7 +44,7 @@ function Show-Error([string]$Message, [string]$Title = '出错了') {
     [void][System.Windows.MessageBox]::Show($Message, $Title, 'OK', 'Error')
 }
 
-$ExcludedAppIds = @(228980)
+$ExcludedAppIds = @(228980, 480)
 $ExcludedNamePattern = '^(Proton\b|Steam Linux Runtime|Steamworks Common Redistributables)'
 $DataDirectory = Join-Path $env:LOCALAPPDATA 'SteamAchievementSelector'
 
@@ -1340,7 +1340,7 @@ function Show-GamePicker {
             if ($remoteIds.Count -and $installed.Count) {
                 try {
                     $api = Resolve-SteamApi $null $installed
-                    $initIds = [uint32[]](@(480) + @($installed | Select-Object -First 3 | ForEach-Object { $_.AppId }))
+                    $initIds = [uint32[]]@($installed | Select-Object -First 5 | ForEach-Object { $_.AppId })
                     $script:ownership = Start-OwnershipCheck $remoteIds $api $initIds
                     $ui.Status.Text = '正在向 Steam 核对已退款的游戏……'
                     $script:ownershipTimer.Start()
