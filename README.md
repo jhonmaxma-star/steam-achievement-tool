@@ -29,7 +29,7 @@
 
 ## 下载和使用
 
-1. 点本页右上角绿色的 **Code → Download ZIP**，解压到任意文件夹。
+1. 到 **[Releases 页面](https://github.com/jhonmaxma-star/steam-achievement-tool/releases/latest)** 下载最新的 `SteamAchievementTool-版本号.zip`，解压到任意文件夹（不要在压缩包里直接运行）。
 2. 登录 Steam，保持 Steam 客户端打开。
 3. 双击 **`打开成就工具.cmd`**。
 4. 在游戏列表里双击游戏（或输入 App ID）打开成就窗口。
