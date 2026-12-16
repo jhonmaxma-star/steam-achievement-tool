@@ -290,14 +290,35 @@ function Get-LatestAccessor([string]$Text, [string]$Interface) {
     if ($best) { 'SteamAPI_{0}_v{1}' -f $Interface, $best.Groups[1].Value }
 }
 
+function Test-Can64BitDll {
+    if (![Environment]::Is64BitOperatingSystem) { return $false }
+    $arch = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE -ErrorAction SilentlyContinue).PROCESSOR_ARCHITECTURE
+    $arch -ne 'ARM64'
+}
+$Can64BitDll = Test-Can64BitDll
+
+function Get-DllMachine([byte[]]$Bytes) {
+    if ($Bytes.Length -lt 0x40 -or $Bytes[0] -ne 0x4D -or $Bytes[1] -ne 0x5A) { return 0 }
+    $offset = [BitConverter]::ToInt32($Bytes, 0x3C)
+    if ($offset -lt 0 -or $offset + 6 -gt $Bytes.Length) { return 0 }
+    if ([BitConverter]::ToUInt32($Bytes, $offset) -ne 0x4550) { return 0 }
+    [BitConverter]::ToUInt16($Bytes, $offset + 4)
+}
+
 function Get-SteamApiInfo([string]$Path) {
     try {
         $file = Get-Item -LiteralPath $Path -ErrorAction Stop
         if ($file.PSIsContainer -or $file.Name -notin @('steam_api.dll', 'steam_api64.dll')) { return $null }
-        $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file.FullName))
+        $bytes = [IO.File]::ReadAllBytes($file.FullName)
     } catch {
         return $null
     }
+    $machine = Get-DllMachine $bytes
+    if ($machine -eq 0x8664) { $is64 = $true }
+    elseif ($machine -eq 0x14C) { $is64 = $false }
+    else { return $null }
+    if ($is64 -and !$Can64BitDll) { return $null }
+    $text = [Text.Encoding]::ASCII.GetString($bytes)
     $required = @(
         'SteamAPI_RunCallbacks', 'SteamAPI_Shutdown',
         'SteamAPI_ISteamUtils_GetAppID', 'SteamAPI_ISteamUser_GetSteamID',
@@ -322,7 +343,7 @@ function Get-SteamApiInfo([string]$Path) {
 
     [pscustomobject]@{
         Path            = $file.FullName
-        Is64Bit         = $file.Name -eq 'steam_api64.dll'
+        Is64Bit         = $is64
         UserStats       = $userStats
         User            = $user
         Utils           = $utils
@@ -359,8 +380,8 @@ function Find-SteamApiFiles([string]$Directory, [int]$Depth = -1) {
     $options = @{ LiteralPath = $Directory; Filter = 'steam_api*.dll'; File = $true; Recurse = $true; ErrorAction = 'SilentlyContinue' }
     if ($Depth -ge 0) { $options.Depth = $Depth }
     Get-ChildItem @options |
-        Where-Object { $_.Name -eq 'steam_api.dll' -or ($_.Name -eq 'steam_api64.dll' -and [Environment]::Is64BitOperatingSystem) } |
-        Sort-Object @{ Expression = { $_.Name -eq 'steam_api64.dll' }; Descending = $true }, @{ Expression = { $_.FullName.Length } }
+        Where-Object { $_.Name -eq 'steam_api.dll' -or $_.Name -eq 'steam_api64.dll' } |
+        Sort-Object @{ Expression = { $_.Name -eq 'steam_api64.dll' -and $Can64BitDll }; Descending = $true }, @{ Expression = { $_.FullName.Length } }
 }
 
 function Save-SteamApiCache([string]$Path) {
