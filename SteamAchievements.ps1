@@ -843,6 +843,7 @@ namespace SteamGui {
         public string Name { get; set; }
         public string Description { get; set; }
         public bool IconLoaded { get; set; }
+        public bool Unreadable { get; set; }
 
         public bool Selected { get { return selected; } set { if (value && !CanSelect) value = false; if (selected != value) { selected = value; Raise("Selected"); } } }
         public bool CanSelect { get { return limitReason == ""; } }
@@ -1772,7 +1773,8 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
     $refreshRowState = {
         param($row)
         [byte]$done = 0
-        if ($script:S::GetAchievement($script:steam.Stats, $row.Id, [ref]$done)) { $row.Unlocked = $done -ne 0 }
+        $row.Unreadable = !$script:S::GetAchievement($script:steam.Stats, $row.Id, [ref]$done)
+        if (!$row.Unreadable) { $row.Unlocked = $done -ne 0 }
         [byte]$ignored = 0
         [uint32]$time = 0
         if ($row.Unlocked -and $script:S::GetUnlockTime($script:steam.Stats, $row.Id, [ref]$ignored, [ref]$time)) {
@@ -1826,9 +1828,14 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
             $reason = if ($owned[$dlc]) { '' } else { "这是 DLC$($dlcName)的成就。当前账号没有这个 DLC，Steam 不允许解锁或取消。" }
             $row.SetLimit('DLC', $reason)
         }
+        foreach ($row in $script:rows) {
+            if ($row.Unreadable -and $row.CanSelect) {
+                $row.SetLimit('读取失败', 'Steam 没有返回这个成就的状态，显示的「未解锁」不一定准确。可以重新登录 Steam 后再打开。')
+            }
+        }
         $blocked = @($script:rows | Where-Object { !$_.CanSelect })
         $script:readyText = '勾选成就后，点右下角的按钮解锁或取消。'
-        if ($blocked.Count) { $script:readyText = "有 $($blocked.Count) 个成就不能修改（没有对应的 DLC 或游戏禁止），鼠标移上去可以看原因。" }
+        if ($blocked.Count) { $script:readyText = "有 $($blocked.Count) 个成就不能修改，鼠标移上去可以看原因。" }
     }
 
     $getRejectReason = {
@@ -1925,18 +1932,35 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
             '。可以在 Steam 成就页刷新核对。'
     }
 
+    $testStatsReady = {
+        param([int]$Count)
+        [byte]$done = 0
+        for ($index = 0; $index -lt $Count; $index++) {
+            $id = $script:S::ReadUtf8($script:S::GetId($script:steam.Stats, $index))
+            if ($id -and $script:S::GetAchievement($script:steam.Stats, $id, [ref]$done)) { return $true }
+        }
+        return $false
+    }
+
+    $getTimeoutText = {
+        param([int]$Count)
+        $owned = $null
+        if ($Api.HasSubscribed -and $Api.Apps) {
+            try { $owned = [bool]$script:S::IsSubscribedApp($script:S::Apps(), $TargetAppId) } catch { }
+        }
+        Write-LaunchLog "读取成就超时：成就数=$Count，账号拥有游戏=$(if ($null -eq $owned) { '未知' } else { $owned })"
+        if ($owned -eq $false) { return "没有读取到成就。`n当前登录的账号没有这个游戏。免费游戏需要先添加到 Steam 库。" }
+        if ($Count -gt 0) { return "Steam 返回了 $Count 个成就，但没有返回你的解锁数据。`n请完全退出 Steam，重新登录后等一两分钟再试。" }
+        "没有读取到成就。`n这个游戏可能没有 Steam 成就，或者 Steam 还没有同步，可以重新登录 Steam 后再试。"
+    }
+
     $tick = {
         try {
             $script:S::RunCallbacks()
             switch ($script:steam.Phase) {
                 'stats' {
                     $count = $script:S::Count($script:steam.Stats)
-                    $ready = $false
-                    if ($count -gt 0) {
-                        $firstId = $script:S::ReadUtf8($script:S::GetId($script:steam.Stats, 0))
-                        [byte]$done = 0
-                        $ready = $firstId -and $script:S::GetAchievement($script:steam.Stats, $firstId, [ref]$done)
-                    }
+                    $ready = & $testStatsReady ([int]$count)
                     if ($ready) {
                         $script:steam.Phase = 'ready'
                         & $buildRows
@@ -1945,8 +1969,7 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
                         $ui.Status.Text = $script:readyText
                     } elseif ([DateTime]::UtcNow -gt $script:steam.Deadline) {
                         $script:steam.Phase = 'failed'
-                        $ui.LoadingText.Text = if ($count -gt 0) { "Steam 在 15 秒内没有返回成就数据。`n请检查网络后关闭窗口重试。" }
-                                               else { "没有读取到成就。`n这个游戏可能没有 Steam 成就，或者 Steam 没有返回数据。" }
+                        $ui.LoadingText.Text = & $getTimeoutText ([int]$count)
                     }
                 }
                 'ready' {
