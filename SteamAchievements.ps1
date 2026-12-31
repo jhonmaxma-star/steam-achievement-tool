@@ -646,6 +646,17 @@ function Get-GameImagePath([uint32]$AppId, [string]$Kind = 'header') {
     $null
 }
 
+function Get-AchievementLimits([uint32]$AppId) {
+    try {
+        $steam = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\Valve\Steam' -Name SteamPath
+        $file = [IO.Path]::Combine($steam, 'appcache', 'stats', "UserGameStatsSchema_$AppId.bin")
+        if ([IO.File]::Exists($file)) { return , [SteamGui.AchievementSchema]::Read($file) }
+    } catch {
+        Write-LaunchLog "读取成就限制失败：$($_.Exception.Message)"
+    }
+    return , (New-Object 'System.Collections.Generic.Dictionary[string,SteamGui.AchievementLimit]')
+}
+
 function Add-HistoryRecords([string]$SteamId, [string]$AppId, [string]$GameName, [string]$Action, $Achievements) {
     try {
         [void][IO.Directory]::CreateDirectory($DataDirectory)
@@ -664,10 +675,107 @@ function Add-HistoryRecords([string]$SteamId, [string]$AppId, [string]$GameName,
 if (!('SteamGui.AchievementRow' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace SteamGui {
+    public class AchievementLimit {
+        public uint DlcAppId;
+        public string DlcName = "";
+        public bool Protected;
+    }
+
+    public static class AchievementSchema {
+        public static Dictionary<string, AchievementLimit> Read(string path) {
+            byte[] data;
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                data = new byte[file.Length];
+                int read = 0, count;
+                while (read < data.Length && (count = file.Read(data, read, data.Length - read)) > 0) read += count;
+            }
+            int pos = 0;
+            var result = new Dictionary<string, AchievementLimit>();
+            foreach (object value in Section(data, ref pos).Values) {
+                var app = value as Dictionary<string, object>;
+                if (app != null) Collect(app, result);
+            }
+            return result;
+        }
+
+        private static void Collect(Dictionary<string, object> app, Dictionary<string, AchievementLimit> result) {
+            var groups = Child(app, "groups");
+            var stats = Child(app, "stats");
+            if (stats == null) return;
+            foreach (object item in stats.Values) {
+                var bits = Child(item as Dictionary<string, object>, "bits");
+                if (bits == null) continue;
+                foreach (object entry in bits.Values) {
+                    var bit = entry as Dictionary<string, object>;
+                    string id = Text(bit, "name");
+                    if (id == "") continue;
+                    var limit = new AchievementLimit();
+                    limit.Protected = (Number(bit, "permission") & 3) != 0;
+                    string groupId = Text(bit, "groupid");
+                    if (groupId == "") groupId = Text(Child(bit, "display"), "groupid");
+                    var group = groupId == "" ? null : Child(groups, groupId);
+                    if (group != null) {
+                        limit.DlcAppId = Number(group, "dlcappid");
+                        var names = Child(group, "name");
+                        limit.DlcName = Text(names, "schinese");
+                        if (limit.DlcName == "") limit.DlcName = Text(names, "english");
+                        if (limit.DlcName == "") limit.DlcName = Text(group, "name");
+                    }
+                    if (limit.Protected || limit.DlcAppId != 0) result[id] = limit;
+                }
+            }
+        }
+
+        private static Dictionary<string, object> Child(Dictionary<string, object> parent, string key) {
+            object value;
+            return parent != null && parent.TryGetValue(key, out value) ? value as Dictionary<string, object> : null;
+        }
+
+        private static string Text(Dictionary<string, object> parent, string key) {
+            object value;
+            if (parent == null || !parent.TryGetValue(key, out value) || value is Dictionary<string, object>) return "";
+            return Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static uint Number(Dictionary<string, object> parent, string key) {
+            uint value;
+            return uint.TryParse(Text(parent, key), out value) ? value : 0;
+        }
+
+        private static Dictionary<string, object> Section(byte[] d, ref int pos) {
+            var result = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            while (pos < d.Length) {
+                byte type = d[pos++];
+                if (type == 8) break;
+                string key = CString(d, ref pos);
+                switch (type) {
+                    case 0: result[key] = Section(d, ref pos); break;
+                    case 1: result[key] = CString(d, ref pos); break;
+                    case 2: result[key] = BitConverter.ToInt32(d, pos); pos += 4; break;
+                    case 3: case 4: case 6: pos += 4; break;
+                    case 7: case 10: result[key] = BitConverter.ToUInt64(d, pos); pos += 8; break;
+                    default: throw new InvalidDataException("unknown type " + type);
+                }
+            }
+            return result;
+        }
+
+        private static string CString(byte[] d, ref int pos) {
+            int start = pos;
+            while (d[pos] != 0) pos++;
+            string s = Encoding.UTF8.GetString(d, start, pos - start);
+            pos++;
+            return s;
+        }
+    }
+
     public static class NativeWindow {
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr processId);
@@ -725,6 +833,7 @@ namespace SteamGui {
         }
 
         private bool selected, unlocked, fromTool;
+        private string limitTag = "", limitReason = "";
         private string unlockTime = "";
         private double percent = -1;
         private object icon;
@@ -735,7 +844,17 @@ namespace SteamGui {
         public string Description { get; set; }
         public bool IconLoaded { get; set; }
 
-        public bool Selected { get { return selected; } set { if (selected != value) { selected = value; Raise("Selected"); } } }
+        public bool Selected { get { return selected; } set { if (value && !CanSelect) value = false; if (selected != value) { selected = value; Raise("Selected"); } } }
+        public bool CanSelect { get { return limitReason == ""; } }
+        public string LimitTag { get { return limitTag; } }
+        public bool HasTag { get { return limitTag != ""; } }
+        public string LimitReason { get { return limitReason; } }
+        public object LimitTip { get { return limitReason == "" ? null : limitReason; } }
+        public void SetLimit(string tag, string reason) {
+            limitTag = tag ?? ""; limitReason = reason ?? "";
+            if (!CanSelect) Selected = false;
+            Raise("LimitTag"); Raise("HasTag"); Raise("LimitReason"); Raise("LimitTip"); Raise("CanSelect");
+        }
         public bool Unlocked { get { return unlocked; } set { if (unlocked != value) { unlocked = value; Raise("Unlocked"); Raise("StatusText"); } } }
         public string StatusText { get { return unlocked ? "已解锁" : "未解锁"; } }
         public bool FromTool { get { return fromTool; } set { if (fromTool != value) { fromTool = value; Raise("FromTool"); Raise("SourceText"); } } }
@@ -1494,7 +1613,14 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
             <DataGridTemplateColumn.CellTemplate>
               <DataTemplate>
                 <CheckBox IsChecked="{Binding Selected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                          HorizontalAlignment="Center" VerticalAlignment="Center" Cursor="Hand"/>
+                          IsEnabled="{Binding CanSelect}" ToolTip="{Binding LimitTip}" ToolTipService.ShowOnDisabled="True"
+                          HorizontalAlignment="Center" VerticalAlignment="Center" Cursor="Hand">
+                  <CheckBox.Style>
+                    <Style TargetType="CheckBox">
+                      <Style.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.2"/></Trigger></Style.Triggers>
+                    </Style>
+                  </CheckBox.Style>
+                </CheckBox>
               </DataTemplate>
             </DataGridTemplateColumn.CellTemplate>
           </DataGridTemplateColumn>
@@ -1510,8 +1636,14 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
           <DataGridTemplateColumn Header="成就" Width="*" SortMemberPath="Name">
             <DataGridTemplateColumn.CellTemplate>
               <DataTemplate>
-                <StackPanel>
-                  <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                <StackPanel ToolTip="{Binding LimitTip}">
+                  <DockPanel LastChildFill="False">
+                    <Border DockPanel.Dock="Left" Background="#3A2F14" BorderBrush="#7A5F1E" BorderThickness="1" CornerRadius="3" Padding="5,0"
+                            Margin="0,0,6,0" VerticalAlignment="Center" Visibility="{Binding HasTag, Converter={StaticResource BoolToVis}}">
+                      <TextBlock Text="{Binding LimitTag}" Foreground="#E3B341" FontSize="11"/>
+                    </Border>
+                    <TextBlock DockPanel.Dock="Left" Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                  </DockPanel>
                   <TextBlock Text="{Binding Description}" Foreground="#8B949E" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0"/>
                 </StackPanel>
               </DataTemplate>
@@ -1672,6 +1804,55 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
         }
     }
 
+    $applyLimits = {
+        $limits = Get-AchievementLimits $TargetAppId
+        $owned = @{}
+        $apps = [IntPtr]::Zero
+        if ($Api.HasSubscribed -and $Api.Apps) { try { $apps = $script:S::Apps() } catch { } }
+        foreach ($row in $script:rows) {
+            $limit = $null
+            if (!$limits.TryGetValue($row.Id, [ref]$limit)) { $row.SetLimit('', ''); continue }
+            if ($limit.Protected) {
+                $row.SetLimit('不可修改', '游戏开发者禁止用客户端修改这个成就，只能在游戏里完成。')
+                continue
+            }
+            $dlc = $limit.DlcAppId
+
+            if (!$owned.ContainsKey($dlc)) {
+                $owned[$dlc] = $true
+                if ($apps -ne [IntPtr]::Zero) { try { $owned[$dlc] = [bool]$script:S::IsSubscribedApp($apps, $dlc) } catch { } }
+            }
+            $dlcName = if ($limit.DlcName) { "「$($limit.DlcName)」" } else { "（App ID $dlc）" }
+            $reason = if ($owned[$dlc]) { '' } else { "这是 DLC$($dlcName)的成就。当前账号没有这个 DLC，Steam 不允许解锁或取消。" }
+            $row.SetLimit('DLC', $reason)
+        }
+        $blocked = @($script:rows | Where-Object { !$_.CanSelect })
+        $script:readyText = '勾选成就后，点右下角的按钮解锁或取消。'
+        if ($blocked.Count) { $script:readyText = "有 $($blocked.Count) 个成就不能修改（没有对应的 DLC 或游戏禁止），鼠标移上去可以看原因。" }
+    }
+
+    $getRejectReason = {
+        param($targets)
+        & $applyLimits
+        $reasons = @($targets | Where-Object { !$_.CanSelect } | ForEach-Object { $_.LimitReason } | Select-Object -Unique)
+        $lines = @('Steam 拒绝了这次修改，成就没有改动。', '')
+        if ($reasons.Count) {
+            $lines += '原因：'
+            $lines += @($reasons | Select-Object -First 5 | ForEach-Object { '· ' + $_ })
+        } else {
+            $lines += '没有查到明确的限制，可以这样试：'
+            $lines += '1. 关闭这个游戏和其他成就工具'
+            $lines += '2. 完全退出 Steam，重新登录，等一两分钟'
+            $lines += '3. 重新打开本工具，只勾选一个成就再试'
+        }
+        $ids = @($targets | Select-Object -First 5 | ForEach-Object { $_.Id }) -join ', '
+        $lines += ''
+        $lines += "游戏：$GameName（App ID $TargetAppId）"
+        $lines += "成就：$ids" + $(if ($targets.Count -gt 5) { " 等 $($targets.Count) 个" } else { '' })
+        $lines += '按 Ctrl+C 可以复制这段文字。'
+        $lines -join "`n"
+    }
+
     $buildRows = {
         $count = [int]$script:S::Count($script:steam.Stats)
         $toolIds = Get-ToolUnlockedIds ([string]$script:steam.SteamId) ([string]$TargetAppId)
@@ -1692,6 +1873,7 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
             $row.add_PropertyChanged({ param($sender, $e) if ($e.PropertyName -eq 'Selected') { & $updateButtons } })
             $script:rows.Add($row)
         }
+        & $applyLimits
         $script:bulkUpdate = $false
         & $updateButtons
         & $updateSummary
@@ -1717,7 +1899,11 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
             $ok = if ($Relock) { $script:S::Clear($script:steam.Stats, $row.Id) } else { $script:S::Unlock($script:steam.Stats, $row.Id) }
             if ($ok) { $row }
         })
-        if (!$accepted.Count) { throw 'Steam 没有接受任何选中的成就。' }
+        if (!$accepted.Count) {
+            $reason = & $getRejectReason $targets
+            Write-LaunchLog ('提交被拒绝：' + $reason.Replace("`n", ' | '))
+            throw $reason
+        }
         if (!$script:S::Store($script:steam.Stats)) { throw 'Steam 没有接受这次提交。' }
         $script:steam.LastStore = [DateTime]::UtcNow
         Add-HistoryRecords ([string]$script:steam.SteamId) ([string]$TargetAppId) $GameName $verb $accepted
@@ -1756,7 +1942,7 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
                         & $buildRows
                         $ui.Loading.Visibility = 'Collapsed'
                         foreach ($button in $ui.SelectVisible, $ui.ClearSelection) { $button.IsEnabled = $true }
-                        $ui.Status.Text = '勾选成就后，点右下角的按钮解锁或取消。'
+                        $ui.Status.Text = $script:readyText
                     } elseif ([DateTime]::UtcNow -gt $script:steam.Deadline) {
                         $script:steam.Phase = 'failed'
                         $ui.LoadingText.Text = if ($count -gt 0) { "Steam 在 15 秒内没有返回成就数据。`n请检查网络后关闭窗口重试。" }
@@ -1905,7 +2091,8 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
             $samples = @(
                 @('初次登场', '完成教程。', $true, $true, 92.4), @('收藏家', '收集 50 件道具。', $true, $false, 41.7),
                 @('不眠之夜', '连续生存 10 个夜晚。', $false, $false, 12.3), @('完美主义者', '在困难难度下不受伤通关。', $false, $false, 2.1),
-                @('（隐藏成就）', '（隐藏成就）', $true, $true, 7.8), @('老朋友', '与同一位好友完成 20 局游戏。', $false, $false, 25.0))
+                @('（隐藏成就）', '（隐藏成就）', $true, $true, 7.8), @('老朋友', '与同一位好友完成 20 局游戏。', $false, $false, 25.0),
+                @('深海来客', '在 DLC 地图中获胜。', $false, $false, 3.4), @('潜水员', '在 DLC 地图中收集 100 个贝壳。', $false, $false, 5.2))
             $i = 0
             foreach ($s in $samples) {
                 $i++
@@ -1913,7 +2100,9 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
                 $row.Number = $i; $row.Id = "ACH_$i"; $row.Name = $s[0]; $row.Description = $s[1]
                 $row.Unlocked = $s[2]; $row.FromTool = $s[3]; $row.Percent = $s[4]
                 if ($row.Unlocked) { $row.UnlockTime = '2026-11-24 16:5' + $i }
-                $row.Selected = ($i -eq 3 -or $i -eq 4)
+                if ($i -eq 7) { $row.SetLimit('DLC', '这是 DLC「示例」的成就。当前账号没有这个 DLC，Steam 不允许解锁或取消。') }
+                if ($i -eq 8) { $row.SetLimit('DLC', '') }
+                $row.Selected = ($i -eq 3 -or $i -eq 4 -or $i -eq 7)
                 $script:rows.Add($row)
             }
             & $updateButtons
