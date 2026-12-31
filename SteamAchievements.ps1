@@ -351,6 +351,8 @@ function Get-SteamApiInfo([string]$Path) {
 
         HasRequestStats = Test-Export $text 'SteamAPI_ISteamUserStats_RequestCurrentStats'
 
+        HasRequestUser  = Test-Export $text 'SteamAPI_ISteamUserStats_RequestUserStats'
+
         HasIcons        = (Test-Export $text 'SteamAPI_ISteamUserStats_GetAchievementIcon') -and
                           (Test-Export $text 'SteamAPI_ISteamUtils_GetImageSize') -and
                           (Test-Export $text 'SteamAPI_ISteamUtils_GetImageRGBA')
@@ -490,6 +492,9 @@ public static class __CLASS__ {
     [return: MarshalAs(UnmanagedType.I1)]
     public static extern bool RequestStats(IntPtr stats);
 
+    [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_RequestUserStats")]
+    public static extern ulong RequestUserStats(IntPtr stats, ulong steamId);
+
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_GetNumAchievements")]
     public static extern uint Count(IntPtr stats);
 
@@ -497,23 +502,28 @@ public static class __CLASS__ {
     public static extern IntPtr GetId(IntPtr stats, uint index);
 
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_GetAchievementDisplayAttribute")]
-    public static extern IntPtr GetAttribute(IntPtr stats, string id, string key);
+    private static extern IntPtr GetAttributeRaw(IntPtr stats, byte[] id, byte[] key);
+    public static IntPtr GetAttribute(IntPtr stats, string id, string key) { return GetAttributeRaw(stats, Utf8(id), Utf8(key)); }
 
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_GetAchievement")]
     [return: MarshalAs(UnmanagedType.I1)]
-    public static extern bool GetAchievement(IntPtr stats, string id, out byte unlocked);
+    private static extern bool GetAchievementRaw(IntPtr stats, byte[] id, out byte unlocked);
+    public static bool GetAchievement(IntPtr stats, string id, out byte unlocked) { return GetAchievementRaw(stats, Utf8(id), out unlocked); }
 
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_GetAchievementAndUnlockTime")]
     [return: MarshalAs(UnmanagedType.I1)]
-    public static extern bool GetUnlockTime(IntPtr stats, string id, out byte unlocked, out uint unixTime);
+    private static extern bool GetUnlockTimeRaw(IntPtr stats, byte[] id, out byte unlocked, out uint unixTime);
+    public static bool GetUnlockTime(IntPtr stats, string id, out byte unlocked, out uint unixTime) { return GetUnlockTimeRaw(stats, Utf8(id), out unlocked, out unixTime); }
 
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_SetAchievement")]
     [return: MarshalAs(UnmanagedType.I1)]
-    public static extern bool Unlock(IntPtr stats, string id);
+    private static extern bool UnlockRaw(IntPtr stats, byte[] id);
+    public static bool Unlock(IntPtr stats, string id) { return UnlockRaw(stats, Utf8(id)); }
 
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_ClearAchievement")]
     [return: MarshalAs(UnmanagedType.I1)]
-    public static extern bool Clear(IntPtr stats, string id);
+    private static extern bool ClearRaw(IntPtr stats, byte[] id);
+    public static bool Clear(IntPtr stats, string id) { return ClearRaw(stats, Utf8(id)); }
 
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_StoreStats")]
     [return: MarshalAs(UnmanagedType.I1)]
@@ -533,7 +543,8 @@ public static class __CLASS__ {
     public static extern IntPtr GetPersonaName(IntPtr friends);
 
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_GetAchievementIcon")]
-    public static extern int GetIcon(IntPtr stats, string id);
+    private static extern int GetIconRaw(IntPtr stats, byte[] id);
+    public static int GetIcon(IntPtr stats, string id) { return GetIconRaw(stats, Utf8(id)); }
 
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUtils_GetImageSize")]
     [return: MarshalAs(UnmanagedType.I1)]
@@ -561,7 +572,12 @@ public static class __CLASS__ {
 
     [DllImport(Library, CallingConvention = Cc, EntryPoint = "SteamAPI_ISteamUserStats_GetAchievementAchievedPercent")]
     [return: MarshalAs(UnmanagedType.I1)]
-    public static extern bool GetPercent(IntPtr stats, string id, out float percent);
+    private static extern bool GetPercentRaw(IntPtr stats, byte[] id, out float percent);
+    public static bool GetPercent(IntPtr stats, string id, out float percent) { return GetPercentRaw(stats, Utf8(id), out percent); }
+
+    private static byte[] Utf8(string text) {
+        return Encoding.UTF8.GetBytes((text ?? String.Empty) + "\0");
+    }
 
     public static string ReadUtf8(IntPtr pointer) {
         if (pointer == IntPtr.Zero) return String.Empty;
@@ -1715,7 +1731,7 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
     if (!$PreviewPng) { $script:S = Import-SteamApi $Api }
     $script:steam = @{
         Initialized = $false; Utils = [IntPtr]::Zero; User = [IntPtr]::Zero; Stats = [IntPtr]::Zero
-        SteamId = 0; Phase = 'connecting'; Deadline = [DateTime]::MinValue; PercentCall = 0; LastStore = [DateTime]::MinValue
+        SteamId = 0; Phase = 'connecting'; Deadline = [DateTime]::MinValue; NextRequest = [DateTime]::MaxValue; PercentCall = 0; LastStore = [DateTime]::MinValue
         Scratch = Join-Path ([IO.Path]::GetTempPath()) ('steam-achievements-' + [guid]::NewGuid())
     }
     $script:rows = New-Object System.Collections.ObjectModel.ObservableCollection[object]
@@ -1932,6 +1948,14 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
             '。可以在 Steam 成就页刷新核对。'
     }
 
+    $requestStats = {
+        $sent = $false
+        if ($Api.HasRequestStats) { $sent = [bool]$script:S::RequestStats($script:steam.Stats) }
+        if ($Api.HasRequestUser) { $sent = ($script:S::RequestUserStats($script:steam.Stats, $script:steam.SteamId) -ne 0) -or $sent }
+        $script:steam.NextRequest = [DateTime]::UtcNow.AddSeconds(5)
+        $sent
+    }
+
     $testStatsReady = {
         param([int]$Count)
         [byte]$done = 0
@@ -1948,7 +1972,7 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
         if ($Api.HasSubscribed -and $Api.Apps) {
             try { $owned = [bool]$script:S::IsSubscribedApp($script:S::Apps(), $TargetAppId) } catch { }
         }
-        Write-LaunchLog "读取成就超时：成就数=$Count，账号拥有游戏=$(if ($null -eq $owned) { '未知' } else { $owned })"
+        Write-LaunchLog "读取成就超时：App ID=$TargetAppId，成就数=$Count，接口=$($Api.UserStats)，文件=$($Api.Path)，账号拥有游戏=$(if ($null -eq $owned) { '未知' } else { $owned })"
         if ($owned -eq $false) { return "没有读取到成就。`n当前登录的账号没有这个游戏。免费游戏需要先添加到 Steam 库。" }
         if ($Count -gt 0) { return "Steam 返回了 $Count 个成就，但没有返回你的解锁数据。`n请完全退出 Steam，重新登录后等一两分钟再试。" }
         "没有读取到成就。`n这个游戏可能没有 Steam 成就，或者 Steam 还没有同步，可以重新登录 Steam 后再试。"
@@ -1967,7 +1991,9 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
                         $ui.Loading.Visibility = 'Collapsed'
                         foreach ($button in $ui.SelectVisible, $ui.ClearSelection) { $button.IsEnabled = $true }
                         $ui.Status.Text = $script:readyText
-                    } elseif ([DateTime]::UtcNow -gt $script:steam.Deadline) {
+                    } elseif ([DateTime]::UtcNow -le $script:steam.Deadline) {
+                        if ([DateTime]::UtcNow -ge $script:steam.NextRequest) { [void](& $requestStats) }
+                    } else {
                         $script:steam.Phase = 'failed'
                         $ui.LoadingText.Text = & $getTimeoutText ([int]$count)
                     }
@@ -2027,9 +2053,9 @@ function Show-AchievementWindow([uint32]$TargetAppId, $Api, [string]$GameName) {
         $ui.Account.Text = if ($persona) { "$persona（$($script:steam.SteamId)）· App ID $TargetAppId" }
                            else { "Steam 账号 $($script:steam.SteamId) · App ID $TargetAppId" }
 
-        if ($Api.HasRequestStats -and !$script:S::RequestStats($script:steam.Stats)) { throw '无法向 Steam 请求成就数据。' }
+        if (($Api.HasRequestStats -or $Api.HasRequestUser) -and !(& $requestStats)) { throw '无法向 Steam 请求成就数据。' }
         $ui.LoadingText.Text = '正在读取成就……'
-        $script:steam.Deadline = [DateTime]::UtcNow.AddSeconds(15)
+        $script:steam.Deadline = [DateTime]::UtcNow.AddSeconds(25)
         $script:steam.Phase = 'stats'
         $script:timer.Start()
     }
